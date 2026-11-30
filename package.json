@@ -1,0 +1,23 @@
+{
+  "name": "@zenworr/pi-watch",
+  "description": "Wake a Pi session when a background tool check matches a jq filter.",
+  "license": "MIT",
+  "repository": "github:zenworr/pi-watch",
+  "keywords": ["pi-package"],
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./watch.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

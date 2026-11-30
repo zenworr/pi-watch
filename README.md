@@ -1,0 +1,42 @@
+# Pi Watch
+
+Wait for a result from any tool callable in a Pi session. `watch` returns `{id}` immediately. It checks the source now and then at the selected interval. No model runs just to check the source. When a check matches, the agent receives the selected evidence in a new turn after Pi becomes idle.
+
+Tested with Pi 1.6.0 and Node 24. Install `jq` on `PATH`, then install the extension:
+
+```sh
+pi install git:github.com/zenworr/pi-watch@main
+```
+
+Start a new Pi session or run `/reload`. To try it without saving it to settings, use `pi -e git:github.com/zenworr/pi-watch@main`. If you previously copied or linked `watch.ts` into Pi's extensions directory, remove that copy before reloading. No MCP adapter or background service is required.
+
+In Code Mode:
+
+```js
+return await tools.watch({
+  tool: 'read', args: {path: 'status.txt'},
+  filter: 'select(startswith("READY"))', intervalSeconds: 10
+})
+```
+
+For an MCP inbox, send the message **once**. Use the actual history tool name, arguments, and result shape from your server. For example, if it accepts `channel` and `oldest` and returns `structuredContent.messages`:
+
+```js
+return await tools.watch({
+  tool: 'mcp__slack__history', args: {channel: channelId, oldest: sentTimestamp},
+  filter: `.structuredContent.messages[] | select(.user == ${JSON.stringify(alexId)}) | {ts, text}`,
+  intervalSeconds: 60
+})
+```
+
+`filter` is a jq expression. Its input is the tool's Pi `structuredContent` if available, otherwise its text as a JSON string. For native MCP the input is a `CallToolResult`, so `.structuredContent` in the filter means the server's structured payload. Some servers instead return JSON text in `.content[0].text`; use `fromjson` there. Use `select(condition)` to wait, not `condition` alone: `empty` and `null` mean “no match”; the first other output, **including `false`**, wakes the agent. Prefer a small result. A filter has 5 seconds and a 64 KiB output limit. Wake text above 8,192 characters is truncated.
+
+- `intervalSeconds` defaults to 60. The interval starts **after** the previous check completes. `timeoutSeconds` is an optional deadline for the whole watch; omit it for no deadline.
+- `watch_list({})` returns `{watches: [{id, tool, ready}]}`. `watch_cancel({id})` stops future checks and suppresses a wake that has not been submitted. Cancellation requests an abort but cannot undo tool side effects. Choose a repeatable observation as the source.
+- A tool error, filter error, or timeout ends the watch and reports why. No automatic retry of a failed call. If a service asks you to slow down, rearm after its retry period. A paginated source must return the target in the queried page. This is a sample, not a durable event log.
+- Watches belong to the current session and branch. Closing, reloading, switching sessions, or navigating the session tree clears them. Multiple results ready together can share a wake. Pi accepts wake requests asynchronously: a failed provider call is not a confirmed delivery to a model.
+- Source calls use Pi's nested tool API, including its validation and hooks. Background checks do not add transcript messages for each sample. Individual background calls are not guaranteed to appear in the registration call's saved usage or nested-call history.
+
+## Verification
+
+In a development checkout, run `npm install --no-save @earendil-works/pi-coding-agent@1.6.0 @earendil-works/pi-ai@1.6.0 typebox@1.3.27`. Then `npm test` runs lifecycle and real SDK routing tests with no model requests. `node test/eval.mjs file` and `node test/eval.mjs mcp` are opt-in real-agent evals. They use the local Pi OpenAI Codex subscription, an isolated workspace, and either a file or a local stdio MCP server. The harness changes the source only after the agent settles, then checks whether the agent returns a new random value without a second prompt. No Slack account is used.

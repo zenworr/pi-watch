@@ -1,0 +1,167 @@
+import { execFile } from 'node:child_process';
+import type { ExtensionAPI, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
+import { Type } from 'typebox';
+
+// A projection emits the evidence itself. A separate boolean predicate can match a
+// reply but accidentally send an unrelated item from the same page.
+function project(filter: string, value: unknown, signal: AbortSignal): Promise<string> {
+  const input = JSON.stringify(value);
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      'jq',
+      ['-c', `first((${filter}) | select(. != null))`],
+      { signal, timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 },
+      (err, stdout, stderr) =>
+        err
+          ? reject(new Error(stderr.trim() || `jq failed: ${err.code ?? err.signal ?? err.name}`))
+          : resolve(stdout.trim()),
+    );
+    // jq can exit (e.g. on a compile error) before it reads its input.
+    child.stdin!.on('error', () => {});
+    child.stdin!.end(input);
+  });
+}
+
+const seconds = Type.Integer({ minimum: 1, maximum: 2147483 });
+const idSchema = Type.Integer({ minimum: 1 });
+const reply = (text: string) => ({ content: [{ type: 'text' as const, text }], details: {} });
+const clip = (s: string) => (s.length <= 8192 ? s : s.slice(0, 8192) + '… [truncated]');
+type Watch = {
+  id: number;
+  tool: string;
+  ctx: ExtensionToolContext;
+  ctrl: AbortController;
+  timer?: NodeJS.Timeout;
+  deadline?: NodeJS.Timeout;
+  notice?: string;
+};
+
+export default function watchExtension(pi: ExtensionAPI) {
+  const watches = new Map<number, Watch>();
+  let next = 1;
+  let delivery: NodeJS.Timeout | undefined;
+
+  function stop(w: Watch) {
+    clearTimeout(w.timer);
+    clearTimeout(w.deadline);
+    w.ctrl.abort();
+  }
+  function flush() {
+    delivery = undefined;
+    const ready = [...watches.values()].filter((w) => w.notice !== undefined);
+    if (!ready.length) return;
+    // Submit one wake from idle. A follow-up submitted during the last moments
+    // of an active run can otherwise miss the agent loop's final queue check.
+    let idle: boolean;
+    try {
+      idle = ready[0].ctx.isIdle();
+    } catch {
+      // Bare SDK dispose invalidates the owner without a shutdown event.
+      clear();
+      return;
+    }
+    if (!idle) {
+      delivery = setTimeout(flush, 250).unref();
+      return;
+    }
+    for (const w of ready) watches.delete(w.id);
+    pi.sendMessage(
+      { customType: 'watch', display: true, content: ready.map((w) => w.notice).join('\n') },
+      { triggerTurn: true, deliverAs: 'followUp' },
+    );
+  }
+  function finish(w: Watch, status: string, evidence = '') {
+    if (w.ctrl.signal.aborted) return;
+    w.notice = `Watch ${w.id} (${w.tool}): ${status}${evidence ? '\n' + clip(evidence) : ''}`;
+    stop(w);
+    delivery ??= setTimeout(flush, 0).unref();
+  }
+  function clear() {
+    for (const w of watches.values()) stop(w);
+    watches.clear();
+    clearTimeout(delivery);
+    delivery = undefined;
+  }
+  pi.on('session_shutdown', clear);
+  pi.on('session_tree', clear);
+
+  pi.registerTool({
+    name: 'watch',
+    label: 'Watch',
+    description:
+      'Repeat a callable Pi tool in the background. Return a watch ID immediately. A jq filter selects evidence: emit the value to wake once, or empty/null to wait (false IS a match). Input is the tool’s structuredContent if present (for native MCP: the CallToolResult), otherwise its joined text. Use for repeatable observations, not the action you are waiting on. No overlapping checks. Default interval: 60 seconds. Errors and optional timeout wake once. Session-local.',
+    parameters: Type.Object({
+      tool: Type.String({ minLength: 1 }),
+      args: Type.Object({}, { additionalProperties: true }),
+      filter: Type.String({ minLength: 1 }),
+      intervalSeconds: Type.Optional(seconds),
+      timeoutSeconds: Type.Optional(seconds),
+    }),
+    outputSchema: Type.Object({ id: idSchema }),
+    reachesTools: (input) => (typeof input.tool === 'string' ? [input.tool] : []),
+    async execute(_id, p, signal, _update, ctx) {
+      signal?.throwIfAborted();
+      const names = ctx.tools.map((t) => t.name);
+      const matches = names.includes(p.tool)
+        ? [p.tool]
+        : names.filter(
+            (n) =>
+              Array.from(n, (c, i) => ((i ? /[a-zA-Z0-9_$]/ : /[a-zA-Z_$]/).test(c) ? c : '_')).join('') ===
+              p.tool,
+          );
+      if (!matches.length) throw new Error(`Not callable: ${p.tool}`);
+      if (matches.length > 1) throw new Error(`Use an exact tool name: ${matches.join(', ')}`);
+      const w: Watch = { id: next++, tool: matches[0], ctx, ctrl: new AbortController() };
+      const check = async () => {
+        try {
+          const { result, isError } = await ctx.executeTool(w.tool, p.args, { signal: w.ctrl.signal });
+          if (w.ctrl.signal.aborted) return;
+          const text = () => result.content.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('\n');
+          if (isError) return finish(w, 'tool error', text());
+          const data = result.structuredContent !== undefined ? result.structuredContent : text();
+          const hit = await project(p.filter, data, w.ctrl.signal);
+          if (w.ctrl.signal.aborted) return;
+          if (hit) finish(w, 'matched', hit);
+          else w.timer = setTimeout(check, (p.intervalSeconds ?? 60) * 1000).unref();
+        } catch (e) {
+          finish(w, 'error', e instanceof Error ? e.message : String(e));
+        }
+      };
+      watches.set(w.id, w);
+      w.timer = setTimeout(check, 0).unref();
+      if (p.timeoutSeconds)
+        w.deadline = setTimeout(() => finish(w, 'timed out'), p.timeoutSeconds * 1000).unref();
+      return { ...reply(`Watch ${w.id} armed.`), structuredContent: { id: w.id } };
+    },
+  });
+  pi.registerTool({
+    name: 'watch_list',
+    label: 'List watches',
+    description: 'List active watches in this session.',
+    parameters: Type.Object({}),
+    outputSchema: Type.Object({
+      watches: Type.Array(Type.Object({ id: idSchema, tool: Type.String(), ready: Type.Boolean() })),
+    }),
+    async execute() {
+      const list = [...watches.values()].map((w) => ({
+        id: w.id,
+        tool: w.tool,
+        ready: w.notice !== undefined,
+      }));
+      return { ...reply(JSON.stringify(list)), structuredContent: { watches: list } };
+    },
+  });
+  pi.registerTool({
+    name: 'watch_cancel',
+    label: 'Cancel watch',
+    description: 'Cancel a watch and suppress any unsent wake.',
+    parameters: Type.Object({ id: idSchema }),
+    async execute(_id, { id }) {
+      const w = watches.get(id);
+      if (!w) return reply(`No active watch ${id}.`);
+      watches.delete(id);
+      stop(w);
+      return reply(`Cancelled watch ${id}.`);
+    },
+  });
+}
