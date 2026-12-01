@@ -65,7 +65,7 @@ for (const mode of ['busy-pair', 'dispose-pending', 'dispose-ready'])
       const n = ++calls;
       observed.push(JSON.stringify(c.messages));
       const s = createAssistantMessageEventStream();
-      const code = `const name=(await searchTools('ticket-reader')).find(t=>t.name==='ticket_reader').name; const ids=[]; for (const v of ['blue-evidence','green-evidence']) ids.push((await tools.watch({tool:name,args:{v},filter:'.'})).id); return ids`;
+      const code = `const name=(await searchTools('ticket-reader')).find(t=>t.name==='ticket_reader').name; const ids=[]; for (const v of ['blue-evidence','green-evidence']) ids.push((await tools.watch({tool:v==='blue-evidence'?name.toUpperCase():name,args:{v},filter:'.'})).id); return ids`;
       const msg = {
         role: 'assistant',
         content:

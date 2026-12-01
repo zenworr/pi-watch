@@ -19,6 +19,8 @@ return await tools.watch({
 })
 ```
 
+`tool` accepts an exact tool name or Code Mode alias. If neither matches, `watch` ignores case when there is only one matching callable tool. For example, `Bash` can select `bash`. If more than one tool matches, use an exact name from the error message.
+
 For an MCP inbox, send the message **once**. Use the actual history tool name, arguments, and result shape from your server. For example, if it accepts `channel` and `oldest` and returns `structuredContent.messages`:
 
 ```js

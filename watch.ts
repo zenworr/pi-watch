@@ -154,13 +154,12 @@ export default function watchExtension(pi: ExtensionAPI) {
     async execute(_id, p, signal, _update, ctx) {
       signal?.throwIfAborted();
       const names = ctx.tools.map((t) => t.name);
-      const matches = names.includes(p.tool)
-        ? [p.tool]
-        : names.filter(
-            (n) =>
-              Array.from(n, (c, i) => ((i ? /[a-zA-Z0-9_$]/ : /[a-zA-Z_$]/).test(c) ? c : '_')).join('') ===
-              p.tool,
-          );
+      const alias = (name: string) => name.replace(/^[0-9]|[^a-zA-Z0-9_$]/gu, '_');
+      let matches = names.includes(p.tool) ? [p.tool] : names.filter((n) => alias(n) === p.tool);
+      if (!matches.length) {
+        const folded = p.tool.toLowerCase();
+        matches = names.filter((n) => n.toLowerCase() === folded || alias(n).toLowerCase() === folded);
+      }
       if (!matches.length) throw new Error(`Not callable: ${p.tool}`);
       if (matches.length > 1) throw new Error(`Use an exact tool name: ${matches.join(', ')}`);
       const w: Watch = {

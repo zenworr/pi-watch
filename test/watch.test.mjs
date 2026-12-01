@@ -12,12 +12,12 @@ async function until(f) {
     await delay(10);
   }
 }
-function fixture(t, executeTool) {
+function fixture(t, executeTool, names = ['source']) {
   const tools = {},
     events = {},
     messages = [];
   let idle = true;
-  const ctx = { tools: [{ name: 'source' }], isIdle: () => idle, executeTool };
+  const ctx = { tools: names.map((name) => ({ name })), isIdle: () => idle, executeTool };
   const bus = createEventBus();
   extension({
     events: bus,
@@ -210,6 +210,29 @@ test('status snapshots separate checking from queued delivery without exposing t
     assert.deepEqual(changes.at(-1), { sessionId: 'fixture', active: 0, watches: [] });
     assert.equal(warming(), undefined);
   }
+});
+test('lookup prefers exact names, then exact Code Mode aliases, then a unique case-insensitive match', async (t) => {
+  const calls = [];
+  const f = fixture(t, async (name) => {
+    calls.push(name);
+    return text(name);
+  }, ['bash', 'Tag', 'tag', 'READ-IT', 'read_it', 'Other-Tool']);
+  for (const [input, expected] of [
+    ['Bash', 'bash'], ['Tag', 'Tag'], ['tag', 'tag'], ['read_it', 'read_it'],
+    ['READ_IT', 'READ-IT'], ['other-tool', 'Other-Tool'], ['OTHER_TOOL', 'Other-Tool'],
+  ]) {
+    const count = f.messages.length + 1;
+    await f.start({ tool: input });
+    await until(() => f.messages.length === count);
+    assert.ok(f.messages.at(-1).includes(`(${expected}): matched`));
+  }
+  assert.deepEqual(calls, ['bash', 'Tag', 'tag', 'read_it', 'READ-IT', 'Other-Tool', 'Other-Tool']);
+});
+test('ambiguous case or alias lists the canonical names and arms no watch', async (t) => {
+  const f = fixture(t, () => assert.fail('unexpected execution'), ['Tag', 'tag', 'Read-It', 'read_it']);
+  await assert.rejects(f.start({ tool: 'TAG' }), /Use an exact tool name: Tag, tag/);
+  await assert.rejects(f.start({ tool: 'Read_IT' }), /Use an exact tool name: Read-It, read_it/);
+  assert.equal(await f.call('watch_list'), '[]');
 });
 test('unknown tool rejected before registration', async (t) => {
   const f = fixture(t, () => {});
