@@ -88,8 +88,12 @@ export default function watchExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'watch',
     label: 'Watch',
+    promptSnippet: 'Poll a tool in the background and wake the session with matching evidence.',
+    promptGuidelines: [
+      'Use watch to check for a result without holding the turn open. For example, send a message once, then watch the tool that reads replies, not the tool that sends messages.',
+    ],
     description:
-      'Repeat a callable Pi tool in the background. Return a watch ID immediately. A jq filter selects evidence: emit the value to wake once, or empty/null to wait (false IS a match). Input is the tool’s structuredContent if present (for native MCP: the CallToolResult), otherwise its joined text. Use for repeatable observations, not the action you are waiting on. No overlapping checks. Default interval: 60 seconds. Errors and optional timeout wake once. Session-local.',
+      'Repeat a callable Pi tool in the background. Return a watch ID immediately. A jq filter selects evidence: emit the value to wake once, or empty/null to wait (false IS a match). Input is the tool’s structuredContent if present (for native MCP: the CallToolResult), otherwise its joined text. No overlapping checks. Default interval: 60 seconds. Errors and optional timeout wake once. Session-local.',
     parameters: Type.Object({
       tool: Type.String({ minLength: 1 }),
       args: Type.Object({}, { additionalProperties: true }),
@@ -137,6 +141,7 @@ export default function watchExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'watch_list',
     label: 'List watches',
+    promptSnippet: 'List active watches in this session.',
     description: 'List active watches in this session.',
     parameters: Type.Object({}),
     outputSchema: Type.Object({
@@ -154,6 +159,7 @@ export default function watchExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'watch_cancel',
     label: 'Cancel watch',
+    promptSnippet: 'Stop a watch by ID before it wakes the session.',
     description: 'Cancel a watch and suppress any unsent wake.',
     parameters: Type.Object({ id: idSchema }),
     async execute(_id, { id }) {
