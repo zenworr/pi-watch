@@ -140,7 +140,8 @@ export default function watchExtension(pi: ExtensionAPI & { setCacheWarmingPendi
     label: 'Watch',
     promptSnippet: 'Poll a tool in the background and wake the session with matching evidence.',
     promptGuidelines: [
-      'Use watch to check for a result without holding the turn open. For example, send a message once, then watch the tool that reads replies, not the tool that sends messages.',
+      'Use watch when you expect a result within a short, predictable window, such as a CI run. For an open-ended wait, such as waiting for someone to review a merge request, use watch only if the user explicitly asks you to monitor it.',
+      'Watch the tool that checks for the result, not the one that starts the work. For example, send a message once, then watch the tool that reads replies.',
     ],
     description:
       'Repeat a callable Pi tool in the background. Return a watch ID immediately. A jq filter selects evidence: emit the value to wake once, or empty/null to wait (false IS a match). Input is the tool’s structuredContent if present (for native MCP: the CallToolResult), otherwise its joined text. No overlapping checks. Default interval: 60 seconds. Errors and optional timeout wake once. Session-local.',
