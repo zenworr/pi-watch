@@ -37,6 +37,22 @@ return await tools.watch({
 - Watches belong to the current session and branch. Closing, reloading, switching sessions, or navigating the session tree clears them. Multiple results ready together can share a wake. Pi accepts wake requests asynchronously: a failed provider call is not a confirmed delivery to a model.
 - Source calls use Pi's nested tool API, including its validation and hooks. Background checks do not add transcript messages for each sample. Individual background calls are not guaranteed to appear in the registration call's saved usage or nested-call history.
 
+## Status for other Pi extensions
+
+Subscribe to `pi-watch:status:changed:v1` on Pi's event bus, then request the current snapshot. The request returns state through its callback even if no watch has changed. If pi-watch is not loaded, there is no response.
+
+```ts
+const sessionId = ctx.sessionManager.getSessionId();
+const receive = (status) => {
+  if (status.sessionId === sessionId) showCount(status.active);
+};
+const unsubscribe = pi.events.on('pi-watch:status:changed:v1', receive);
+pi.events.emit('pi-watch:status:request:v1', {sessionId, respond: receive});
+// Call unsubscribe() when the consumer is disposed.
+```
+
+Each snapshot contains `{sessionId, active, watches}`. Each watch has `{id, tool, ready, intervalSeconds, startedAt}` (Unix milliseconds). `active` counts watches still checking. A `ready` watch has stopped checking and is waiting to deliver its notice. Changes are emitted on registration, completion, removal or reset, not on each poll. Snapshots contain no tool arguments, filters, or results. They are notifications, not a durable history.
+
 ## Verification
 
 In a development checkout, run `npm install --no-save @earendil-works/pi-coding-agent@1.6.0 @earendil-works/pi-ai@1.6.0 typebox@1.3.27`. Then `npm test` runs lifecycle and real SDK routing tests with no model requests. `node test/eval.mjs file` and `node test/eval.mjs mcp` are opt-in real-agent evals. They use the local Pi OpenAI Codex subscription, an isolated workspace, and either a file or a local stdio MCP server. The harness changes the source only after the agent settles, then checks whether the agent returns a new random value without a second prompt. No Slack account is used.

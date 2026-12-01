@@ -29,6 +29,8 @@ const clip = (s: string) => (s.length <= 8192 ? s : s.slice(0, 8192) + '… [tru
 type Watch = {
   id: number;
   tool: string;
+  intervalSeconds: number;
+  startedAt: number;
   ctx: ExtensionToolContext;
   ctrl: AbortController;
   timer?: NodeJS.Timeout;
@@ -36,10 +38,46 @@ type Watch = {
   notice?: string;
 };
 
+export interface WatchStatusV1 {
+  sessionId: string;
+  active: number;
+  watches: { id: number; tool: string; ready: boolean; intervalSeconds: number; startedAt: number }[];
+}
+
 export default function watchExtension(pi: ExtensionAPI) {
   const watches = new Map<number, Watch>();
   let next = 1;
   let delivery: NodeJS.Timeout | undefined;
+
+  let sessionId: string;
+  const list = () =>
+    Array.from(watches.values(), ({ id, tool, notice, intervalSeconds, startedAt }) => ({
+      id,
+      tool,
+      ready: notice !== undefined,
+      intervalSeconds,
+      startedAt,
+    }));
+  function snapshot(): WatchStatusV1 {
+    const entries = list();
+    return { sessionId, active: entries.filter((w) => !w.ready).length, watches: entries };
+  }
+  function changed() {
+    // A bare SDK dispose can invalidate pi.events without a shutdown event.
+    try {
+      pi.events.emit('pi-watch:status:changed:v1', snapshot());
+    } catch {
+      clear();
+    }
+  }
+  pi.on('session_start', (_event, ctx) => {
+    sessionId = ctx.sessionManager.getSessionId();
+  });
+  pi.events.on('pi-watch:status:request:v1', (data) => {
+    const request = data as { sessionId?: string; respond?: (status: WatchStatusV1) => void } | undefined;
+    if (sessionId && request?.sessionId === sessionId && typeof request.respond === 'function')
+      request.respond(snapshot());
+  });
 
   function stop(w: Watch) {
     clearTimeout(w.timer);
@@ -65,6 +103,7 @@ export default function watchExtension(pi: ExtensionAPI) {
       return;
     }
     for (const w of ready) watches.delete(w.id);
+    changed();
     pi.sendMessage(
       { customType: 'watch', display: true, content: ready.map((w) => w.notice).join('\n') },
       { triggerTurn: true, deliverAs: 'followUp' },
@@ -75,6 +114,7 @@ export default function watchExtension(pi: ExtensionAPI) {
     w.notice = `Watch ${w.id} (${w.tool}): ${status}${evidence ? '\n' + clip(evidence) : ''}`;
     stop(w);
     delivery ??= setTimeout(flush, 0).unref();
+    changed();
   }
   function clear() {
     for (const w of watches.values()) stop(w);
@@ -82,8 +122,13 @@ export default function watchExtension(pi: ExtensionAPI) {
     clearTimeout(delivery);
     delivery = undefined;
   }
-  pi.on('session_shutdown', clear);
-  pi.on('session_tree', clear);
+  function reset() {
+    if (!watches.size) return;
+    clear();
+    changed();
+  }
+  pi.on('session_shutdown', reset);
+  pi.on('session_tree', reset);
 
   pi.registerTool({
     name: 'watch',
@@ -115,7 +160,14 @@ export default function watchExtension(pi: ExtensionAPI) {
           );
       if (!matches.length) throw new Error(`Not callable: ${p.tool}`);
       if (matches.length > 1) throw new Error(`Use an exact tool name: ${matches.join(', ')}`);
-      const w: Watch = { id: next++, tool: matches[0], ctx, ctrl: new AbortController() };
+      const w: Watch = {
+        id: next++,
+        tool: matches[0],
+        intervalSeconds: p.intervalSeconds ?? 60,
+        startedAt: Date.now(),
+        ctx,
+        ctrl: new AbortController(),
+      };
       const check = async () => {
         try {
           const { result, isError } = await ctx.executeTool(w.tool, p.args, { signal: w.ctrl.signal });
@@ -126,7 +178,7 @@ export default function watchExtension(pi: ExtensionAPI) {
           const hit = await project(p.filter, data, w.ctrl.signal);
           if (w.ctrl.signal.aborted) return;
           if (hit) finish(w, 'matched', hit);
-          else w.timer = setTimeout(check, (p.intervalSeconds ?? 60) * 1000).unref();
+          else w.timer = setTimeout(check, w.intervalSeconds * 1000).unref();
         } catch (e) {
           finish(w, 'error', e instanceof Error ? e.message : String(e));
         }
@@ -135,6 +187,7 @@ export default function watchExtension(pi: ExtensionAPI) {
       w.timer = setTimeout(check, 0).unref();
       if (p.timeoutSeconds)
         w.deadline = setTimeout(() => finish(w, 'timed out'), p.timeoutSeconds * 1000).unref();
+      changed();
       return { ...reply(`Watch ${w.id} armed.`), structuredContent: { id: w.id } };
     },
   });
@@ -167,6 +220,7 @@ export default function watchExtension(pi: ExtensionAPI) {
       if (!w) return reply(`No active watch ${id}.`);
       watches.delete(id);
       stop(w);
+      changed();
       return reply(`Cancelled watch ${id}.`);
     },
   });

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import extension from '../watch.ts';
+import { createEventBus } from '@earendil-works/pi-coding-agent';
 
 const text = (s) => ({ isError: false, result: { content: [{ type: 'text', text: s }] } });
 async function until(f) {
@@ -17,7 +18,9 @@ function fixture(t, executeTool) {
     messages = [];
   let idle = true;
   const ctx = { tools: [{ name: 'source' }], isIdle: () => idle, executeTool };
+  const bus = createEventBus();
   extension({
+    events: bus,
     registerTool: (def) => {
       tools[def.name] = def;
     },
@@ -29,10 +32,12 @@ function fixture(t, executeTool) {
       messages.push(msg.content);
     },
   });
+  events.session_start({}, { sessionManager: { getSessionId: () => 'fixture' } });
   t.after(() => events.session_shutdown());
   const call = async (tool, args = {}) =>
     (await tools[tool].execute('fixture', args, undefined, undefined, ctx)).content[0].text;
   return {
+    bus,
     events,
     messages,
     call,
@@ -158,6 +163,48 @@ test('invalid filter and tool failure surface once rather than polling forever',
   await until(() => f.messages.join('\n').includes('jq:') && f.messages.join('\n').includes('access denied'));
   assert.equal(count, 2);
   assert.equal(await f.call('watch_list'), '[]');
+});
+test('status snapshots separate checking from queued delivery without exposing tool data', async (t) => {
+  const f = fixture(t, async (_, args) => text(args.secret));
+  const changes = [];
+  f.bus.on('pi-watch:status:changed:v1', (s) => changes.push(s));
+  const status = (sessionId = 'fixture') => {
+    let value;
+    f.bus.emit('pi-watch:status:request:v1', {
+      sessionId,
+      respond: (s) => {
+        value = s;
+      },
+    });
+    return value;
+  };
+  assert.equal(status('other'), undefined);
+  assert.deepEqual(status(), { sessionId: 'fixture', active: 0, watches: [] });
+  f.busy();
+  await f.start({ args: { secret: 'not-for-events' } });
+  assert.equal(status().active, 1);
+  assert.equal(status().watches[0].intervalSeconds, 1);
+  status().watches.pop();
+  assert.equal(status().watches.length, 1);
+  await until(() => status().watches[0].ready);
+  assert.equal(status().active, 0);
+  f.settle();
+  await until(() => f.messages.length === 1);
+  assert.deepEqual(
+    changes.map((s) => [s.active, s.watches.length]),
+    [
+      [1, 1],
+      [0, 1],
+      [0, 0],
+    ],
+  );
+  assert.doesNotMatch(JSON.stringify(changes), /not-for-events/);
+  for (const reset of ['cancel', 'session_tree', 'session_shutdown']) {
+    await f.start({ filter: 'empty' });
+    if (reset === 'cancel') await f.call('watch_cancel', { id: status().watches[0].id });
+    else f.events[reset]();
+    assert.deepEqual(changes.at(-1), { sessionId: 'fixture', active: 0, watches: [] });
+  }
 });
 test('unknown tool rejected before registration', async (t) => {
   const f = fixture(t, () => {});
