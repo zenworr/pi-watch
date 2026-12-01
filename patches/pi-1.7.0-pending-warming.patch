@@ -1,0 +1,347 @@
+Optional source patch for earendil-works/pi v1.7.0 (fb0fe823539f6d04850f6e34748c01f01f212e1f).
+The upstream source is distributed under the following license:
+
+MIT License
+
+Copyright (c) 2026 Earendil Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+diff --git a/packages/coding-agent/docs/extensions.md b/packages/coding-agent/docs/extensions.md
+index 19184b1..6b22088 100644
+--- a/packages/coding-agent/docs/extensions.md
++++ b/packages/coding-agent/docs/extensions.md
+@@ -909,6 +909,10 @@ pi.on("provider_stream_event", (event, ctx) => {
+ 
+ `event.data` is not necessarily the original HTTP bytes or SSE frame. Treat it as read-only because mutation can affect normalization. Handlers are awaited in stream order, so slow handlers delay stream consumption. Handler errors are reported without changing the provider response. See [`debug-provider.ts`](../examples/extensions/debug-provider.ts) for an opt-in viewer that groups raw events by assistant message.
+ 
++#### Pending work and cache warming
++
++Call `pi.setCacheWarmingPending(true)` while your extension is waiting for work, and pass `false` when it is done. In idle warming mode, Pi uses the one-hour age limit while any extension reports pending work. Both the one-hour limit and the normal 30-minute idle limit start at the last real model request. This signal does not keep a turn open, start a stopped warmer, or force a refresh.
++
+ #### cache_warming_decision
+ 
+ Fired before each prompt-cache refresh with Pi's decision filled in. The event carries only Pi's cost estimates; use `ctx.model`, `ctx.isIdle()`, and `ctx.getContextUsage()` for everything else.
+diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
+index 3967ae0..103c48e 100644
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -277,7 +277,8 @@ export interface AgentSessionConfig {
+ 	/** Canonical model/auth runtime used by coding-agent internals. */
+ 	modelRuntime: ModelRuntime;
+ 	/** Keeps the prompt cache entry of the last session request warm. */
+-	cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
++	cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed"> &
++		Partial<Pick<CacheWarmer, "setPendingWork">>;
+ 	/** Initial active built-in tool names. Default: [read, bash, edit, write] */
+ 	initialActiveToolNames?: string[];
+ 	/**
+@@ -503,7 +504,7 @@ export class AgentSession {
+ 	private _extensionsBound = false;
+ 
+ 	private _modelRuntime: ModelRuntime;
+-	private _cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
++	private _cacheWarmer?: AgentSessionConfig["cacheWarmer"];
+ 
+ 	// Tool registry for extension getTools/setTools
+ 	private _toolRegistry: Map<string, AgentTool> = new Map();
+@@ -3618,6 +3619,7 @@ export class AgentSession {
+ 					void this.abort();
+ 				},
+ 				hasPendingMessages: () => this.pendingMessageCount > 0,
++				setCacheWarmingPending: (pending) => this._cacheWarmer?.setPendingWork?.(pending),
+ 				shutdown: () => {
+ 					this._extensionShutdownHandler?.();
+ 				},
+diff --git a/packages/coding-agent/src/core/cache-warmer.ts b/packages/coding-agent/src/core/cache-warmer.ts
+index 97176f1..fe0463d 100644
+--- a/packages/coding-agent/src/core/cache-warmer.ts
++++ b/packages/coding-agent/src/core/cache-warmer.ts
+@@ -78,6 +78,8 @@ interface ActiveRun extends CacheWarmRequest {
+ 	nextWarmAt: number;
+ 	/** Set while a refresh that an extension forced is in flight. */
+ 	extensionOverride: boolean;
++	/** A dispatched refresh may still return billable usage after the age limit changes. */
++	providerRefresh?: { stopAfter?: string };
+ 	timer?: ReturnType<typeof setTimeout>;
+ }
+ 
+@@ -88,6 +90,7 @@ interface ActiveRun extends CacheWarmRequest {
+  */
+ export class CacheWarmer {
+ 	private run?: ActiveRun;
++	private pendingWork = false;
+ 	private inactive: CacheWarmingStatus;
+ 	private readonly models: Pick<ModelRuntime, "streamSimple">;
+ 	private readonly sessionManager: Pick<SessionManager, "appendUsage" | "getBranch">;
+@@ -177,10 +180,13 @@ export class CacheWarmer {
+ 			return;
+ 		}
+ 		run.phase = "idle";
+-		const deadline = run.startedAt + CACHE_WARMING_MAX_IDLE_AGE_MS;
+-		if (run.nextWarmAt > deadline || Date.now() >= deadline) {
+-			this.stop("30-minute idle safety limit reached");
+-		}
++		this.withinSafetyLimit(run);
++	}
++
++	/** Pending work changes only the age limit of an existing idle run. */
++	setPendingWork(pending: boolean): void {
++		this.pendingWork = pending;
++		if (this.run?.phase === "idle") this.withinSafetyLimit(this.run);
+ 	}
+ 
+ 	/** Reconcile an active run after the persisted warming mode changes. */
+@@ -215,12 +221,7 @@ export class CacheWarmer {
+ 		// the planned pre-expiry margin for that delay and request dispatch; a
+ 		// late refresh is likely a full-price cache write, not a cache warm.
+ 		run.refreshDeadlineAt = run.nextWarmAt + Math.floor((run.ttlMs - run.delayMs) / 2);
+-		const deadline =
+-			run.startedAt + (run.phase === "idle" ? CACHE_WARMING_MAX_IDLE_AGE_MS : CACHE_WARMING_MAX_AGE_MS);
+-		if (run.nextWarmAt > deadline || Date.now() >= deadline) {
+-			this.stop(run.phase === "idle" ? "30-minute idle safety limit reached" : "one-hour safety limit reached");
+-			return;
+-		}
++		if (!this.withinSafetyLimit(run)) return;
+ 		run.timer = setTimeout(() => void this.refresh(run), Math.max(0, run.nextWarmAt - Date.now()));
+ 		run.timer.unref?.();
+ 	}
+@@ -256,6 +257,7 @@ export class CacheWarmer {
+ 		}
+ 
+ 		run.extensionOverride = extensionOverride;
++		run.providerRefresh = {};
+ 		try {
+ 			const message = await this.models
+ 				.streamSimple(run.model, run.context, getCacheWarmingRequestOptions(run.options, run.controller.signal))
+@@ -274,11 +276,25 @@ export class CacheWarmer {
+ 		} catch {
+ 			// Cache warming is best-effort and must not affect the active agent run.
+ 		}
+-		if (this.run === run) this.schedule(run);
++		if (this.run !== run) return;
++		const stopAfter = run.providerRefresh.stopAfter;
++		run.providerRefresh = undefined;
++		if (stopAfter) this.stop(stopAfter);
++		else this.schedule(run);
++	}
++
++	private withinSafetyLimit(run: ActiveRun): boolean {
++		const idleLimit = run.phase === "idle" && !this.pendingWork;
++		const deadline = run.startedAt + (idleLimit ? CACHE_WARMING_MAX_IDLE_AGE_MS : CACHE_WARMING_MAX_AGE_MS);
++		if (run.nextWarmAt <= deadline && Date.now() < deadline) return true;
++		const reason = idleLimit ? "30-minute idle safety limit reached" : "one-hour safety limit reached";
++		if (run.providerRefresh) run.providerRefresh.stopAfter = reason;
++		else this.stop(reason);
++		return false;
+ 	}
+ 
+ 	private refreshDeadlineMissed(run: ActiveRun): boolean {
+-		if (Date.now() <= run.refreshDeadlineAt) return false;
++		if (Date.now() <= run.refreshDeadlineAt) return !this.withinSafetyLimit(run);
+ 		this.stop("cache refresh deadline missed");
+ 		return true;
+ 	}
+diff --git a/packages/coding-agent/src/core/extensions/loader.ts b/packages/coding-agent/src/core/extensions/loader.ts
+index 5e0aee1..f9b6d9f 100644
+--- a/packages/coding-agent/src/core/extensions/loader.ts
++++ b/packages/coding-agent/src/core/extensions/loader.ts
+@@ -328,6 +328,13 @@ function createExtensionAPI(
+ 			});
+ 		},
+ 
++		setCacheWarmingPending(pending: boolean): void {
++			assertActive();
++			if (pending === Boolean(extension.cacheWarmingPending)) return;
++			extension.cacheWarmingPending = pending;
++			runtime.cacheWarmingPendingChanged?.();
++		},
++
+ 		registerShortcut(
+ 			shortcut: KeyId,
+ 			options: {
+diff --git a/packages/coding-agent/src/core/extensions/runner.ts b/packages/coding-agent/src/core/extensions/runner.ts
+index d62cb05..3dd4db3 100644
+--- a/packages/coding-agent/src/core/extensions/runner.ts
++++ b/packages/coding-agent/src/core/extensions/runner.ts
+@@ -456,6 +456,11 @@ export class ExtensionRunner {
+ 		this.getSignalFn = contextActions.getSignal;
+ 		this.abortFn = contextActions.abort;
+ 		this.hasPendingMessagesFn = contextActions.hasPendingMessages;
++		this.runtime.cacheWarmingPendingChanged = () =>
++			contextActions.setCacheWarmingPending?.(
++				!this.staleMessage && this.extensions.some((ext) => ext.cacheWarmingPending),
++			);
++		this.runtime.cacheWarmingPendingChanged();
+ 		this.shutdownHandler = contextActions.shutdown;
+ 		this.getContextUsageFn = contextActions.getContextUsage;
+ 		this.compactFn = contextActions.compact;
+@@ -736,6 +741,7 @@ export class ExtensionRunner {
+ 	): void {
+ 		if (!this.staleMessage) {
+ 			this.staleMessage = message;
++			this.runtime.cacheWarmingPendingChanged?.();
+ 			this.runtime.invalidate(message);
+ 		}
+ 	}
+diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
+index e17ec8a..0f57af4 100644
+--- a/packages/coding-agent/src/core/extensions/types.ts
++++ b/packages/coding-agent/src/core/extensions/types.ts
+@@ -1733,6 +1733,9 @@ export interface ExtensionAPI {
+ 	/** Register a custom command. */
+ 	registerCommand(name: string, options: Omit<RegisteredCommand, "name" | "sourceInfo">): void;
+ 
++	/** Report whether this extension has pending work for the session's cache-warming age limit. */
++	setCacheWarmingPending(pending: boolean): void;
++
+ 	/** Register a keyboard shortcut. */
+ 	registerShortcut(
+ 		shortcut: KeyId,
+@@ -2209,6 +2212,7 @@ export type SetLabelHandler = (entryId: string, label: string | undefined) => vo
+  * Contains flag values (defaults set during registration, CLI values set after).
+  */
+ export interface ExtensionRuntimeState {
++	cacheWarmingPendingChanged?: () => void;
+ 	flagValues: Map<string, boolean | string>;
+ 	/** Legacy provider-config registrations queued during extension loading, processed when runner binds. */
+ 	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; extensionPath: string }>;
+@@ -2271,6 +2275,7 @@ export interface ExtensionActions {
+  * Required by all modes.
+  */
+ export interface ExtensionContextActions {
++	setCacheWarmingPending?: (pending: boolean) => void;
+ 	getModel: () => Model<any> | undefined;
+ 	getScopedModels: () => readonly ScopedModel[];
+ 	isIdle: () => boolean;
+@@ -2328,6 +2333,7 @@ export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionAction
+ 
+ /** Loaded extension with all registered items. */
+ export interface Extension {
++	cacheWarmingPending?: boolean;
+ 	path: string;
+ 	resolvedPath: string;
+ 	hidden?: boolean;
+diff --git a/packages/coding-agent/test/cache-warmer.test.ts b/packages/coding-agent/test/cache-warmer.test.ts
+index 4923470..d63c786 100644
+--- a/packages/coding-agent/test/cache-warmer.test.ts
++++ b/packages/coding-agent/test/cache-warmer.test.ts
+@@ -289,6 +289,65 @@ describe("cache warming", () => {
+ 		expect(streaming.warmer.status.reason).toBe("agent run settled");
+ 	});
+ 
++	it("uses the last real request for the pending-work limit without making the turn active", async () => {
++		vi.useFakeTimers();
++		const { warmer, calls } = fakeRuntime({ decide: () => "warm" });
++		warmer.start(request(), current);
++		await vi.advanceTimersByTimeAsync(20 * 60_000);
++		warmer.setPendingWork(true);
++		warmer.onAgentSettled();
++		expect(warmer.status.decision?.phase).toBe("idle");
++		await vi.advanceTimersByTimeAsync(15 * 60_000);
++		warmer.setPendingWork(true);
++		await vi.advanceTimersByTimeAsync(35 * 60_000);
++		expect(calls).toHaveLength(13); // Every 4m30s; the last refresh was at 58m30s.
++		expect(warmer.status.reason).toBe("one-hour safety limit reached");
++	});
++
++	it("restores idle policy on release and never starts a stopped warmer", async () => {
++		vi.useFakeTimers();
++		const { warmer, calls } = fakeRuntime({ decide: () => "warm" });
++		warmer.start(request(), current);
++		warmer.setPendingWork(true);
++		warmer.onAgentSettled();
++		await vi.advanceTimersByTimeAsync(31 * 60_000);
++		warmer.setPendingWork(false);
++		expect(warmer.status.reason).toBe("30-minute idle safety limit reached");
++		warmer.setPendingWork(true);
++		await vi.advanceTimersByTimeAsync(30 * 60_000);
++		expect(calls).toHaveLength(6);
++	});
++
++	it.each(["decision", "provider"] as const)("releases pending work during the %s step", async (step) => {
++		vi.useFakeTimers();
++		const gate = Promise.withResolvers<void>();
++		let hold = false;
++		const { warmer, calls, warmedEntries } = fakeRuntime({
++			decide: async () => {
++				if (hold && step === "decision") await gate.promise;
++				return "warm" as const;
++			},
++			result: async (model) => {
++				if (hold && step === "provider") await gate.promise;
++				return response(model);
++			},
++		});
++		warmer.start(request(), current);
++		warmer.setPendingWork(true);
++		warmer.onAgentSettled();
++		await vi.advanceTimersByTimeAsync(30 * 60_000);
++		expect(calls).toHaveLength(6);
++		hold = true;
++		await vi.advanceTimersByTimeAsync(90_000);
++		warmer.setPendingWork(false);
++		warmer.setPendingWork(true);
++		gate.resolve();
++		await vi.advanceTimersByTimeAsync(30 * 60_000);
++		expect(calls).toHaveLength(step === "provider" ? 7 : 6);
++		expect(warmedEntries).toHaveLength(calls.length);
++		expect(warmer.status.reason).toBe("30-minute idle safety limit reached");
++	});
++
+ 	it("aborts replaced requests and does not record failed refreshes", async () => {
+ 		vi.useFakeTimers();
+ 		let release!: () => void;
+diff --git a/packages/coding-agent/test/extensions-runner.test.ts b/packages/coding-agent/test/extensions-runner.test.ts
+index 3ddb1c4..cc8af06 100644
+--- a/packages/coding-agent/test/extensions-runner.test.ts
++++ b/packages/coding-agent/test/extensions-runner.test.ts
+@@ -112,6 +112,32 @@ describe("ExtensionRunner", () => {
+ 		getScopedModels: () => [],
+ 	};
+ 
++	it("combines pending cache work from live extensions and clears it on invalidation", async () => {
++		const runtime = createExtensionRuntime();
++		const bus = createEventBus();
++		const signals: Array<(pending: boolean) => void> = [];
++		const factory: ExtensionFactory = (pi) => {
++			signals.push(pi.setCacheWarmingPending);
++		};
++		const extensions = [
++			await loadExtensionFromFactory(factory, tempDir, bus, runtime, "/first"),
++			await loadExtensionFromFactory(factory, tempDir, bus, runtime, "/second"),
++		];
++		const runner = new ExtensionRunner(extensions, runtime, tempDir, sessionManager, modelRegistry);
++		const pending = vi.fn();
++		runner.bindCore(extensionActions, { ...extensionContextActions, setCacheWarmingPending: pending });
++		signals[0](true);
++		signals[1](true);
++		signals[0](false);
++		expect(pending).toHaveBeenLastCalledWith(true);
++		signals[1](false);
++		expect(pending).toHaveBeenLastCalledWith(false);
++		signals[1](true);
++		runner.invalidate();
++		expect(pending).toHaveBeenLastCalledWith(false);
++		expect(() => signals[1](true)).toThrow(/stale/);
++	});
++
+ 	describe("scopedModels", () => {
+ 		it("reflects the getScopedModels context action on ctx.scopedModels", async () => {
+ 			const result = await discoverAndLoadExtensions([], tempDir, tempDir);

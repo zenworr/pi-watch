@@ -16,11 +16,12 @@ function fixture(t, executeTool, names = ['source']) {
   const tools = {},
     events = {},
     messages = [];
-  let idle = true;
+  let idle = true, pending = false;
   const ctx = { tools: names.map((name) => ({ name })), isIdle: () => idle, executeTool };
   const bus = createEventBus();
   extension({
     events: bus,
+    setCacheWarmingPending: (value) => { pending = value; },
     registerTool: (def) => {
       tools[def.name] = def;
     },
@@ -41,6 +42,7 @@ function fixture(t, executeTool, names = ['source']) {
     events,
     messages,
     call,
+    pending: () => pending,
     busy: () => {
       idle = false;
     },
@@ -209,6 +211,27 @@ test('status snapshots separate checking from queued delivery without exposing t
     else f.events[reset]();
     assert.deepEqual(changes.at(-1), { sessionId: 'fixture', active: 0, watches: [] });
     assert.equal(warming(), undefined);
+  }
+});
+test('reports pending until the last check ends, not until delivery', async (t) => {
+  const f = fixture(t, async () => text('ready'));
+  f.busy();
+  await f.start({ filter: 'empty' });
+  await f.start();
+  const end = Date.now() + 3000;
+  while (!JSON.parse(await f.call('watch_list')).some(w => w.ready)) {
+    assert.ok(Date.now() < end);
+    await delay(10);
+  }
+  assert.equal(f.pending(), true);
+  await f.call('watch_cancel', { id: 1 });
+  assert.equal(f.pending(), false);
+  assert.equal(f.messages.length, 0);
+  for (const reset of ['session_tree', 'session_shutdown']) {
+    await f.start({ filter: 'empty' });
+    assert.equal(f.pending(), true);
+    f.events[reset]();
+    assert.equal(f.pending(), false);
   }
 });
 test('lookup prefers exact names, then exact Code Mode aliases, then a unique case-insensitive match', async (t) => {

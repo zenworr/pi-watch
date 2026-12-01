@@ -44,7 +44,7 @@ export interface WatchStatusV1 {
   watches: { id: number; tool: string; ready: boolean; intervalSeconds: number; startedAt: number }[];
 }
 
-export default function watchExtension(pi: ExtensionAPI) {
+export default function watchExtension(pi: ExtensionAPI & { setCacheWarmingPending?(pending: boolean): void }) {
   const watches = new Map<number, Watch>();
   let next = 1;
   let delivery: NodeJS.Timeout | undefined;
@@ -65,7 +65,9 @@ export default function watchExtension(pi: ExtensionAPI) {
   function changed() {
     // A bare SDK dispose can invalidate pi.events without a shutdown event.
     try {
-      pi.events.emit('pi-watch:status:changed:v1', snapshot());
+      const status = snapshot();
+      pi.setCacheWarmingPending?.(status.active !== 0);
+      pi.events.emit('pi-watch:status:changed:v1', status);
     } catch {
       clear();
     }
