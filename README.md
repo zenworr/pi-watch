@@ -35,6 +35,7 @@ return await tools.watch({
 - `watch_list({})` returns `{watches: [{id, tool, ready}]}`. `watch_cancel({id})` stops future checks and suppresses a wake that has not been submitted. Cancellation requests an abort but cannot undo tool side effects. Choose a tool you can safely call more than once. For example, read the inbox on each check; do not send the original message again.
 - A tool error, filter error, or timeout ends the watch and reports why. No automatic retry of a failed call. If a service asks you to slow down, rearm after its retry period. A paginated source must return the target in the queried page. This is a sample, not a durable event log.
 - Watches belong to the current session and branch. Closing, reloading, switching sessions, or navigating the session tree clears them. Multiple results ready together can share a wake. Pi accepts wake requests asynchronously: a failed provider call is not a confirmed delivery to a model.
+- While any watch is still checking, it asks Pi to refresh an eligible prompt cache at Pi’s next warming decision. Refreshes can use quota. This does not start a stopped warmer or extend Pi’s idle limit. A result waiting for delivery does not request warming.
 - Source calls use Pi's nested tool API, including its validation and hooks. Background checks do not add transcript messages for each sample. Individual background calls are not guaranteed to appear in the registration call's saved usage or nested-call history.
 
 ## Status for other Pi extensions

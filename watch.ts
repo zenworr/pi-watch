@@ -127,6 +127,9 @@ export default function watchExtension(pi: ExtensionAPI) {
     clear();
     changed();
   }
+  pi.on('cache_warming_decision', () => {
+    for (const w of watches.values()) if (w.notice === undefined) return { action: 'warm' };
+  });
   pi.on('session_shutdown', reset);
   pi.on('session_tree', reset);
 

@@ -178,16 +178,20 @@ test('status snapshots separate checking from queued delivery without exposing t
     });
     return value;
   };
+  const warming = () => f.events.cache_warming_decision({ action: 'stop' });
+  assert.equal(warming(), undefined);
   assert.equal(status('other'), undefined);
   assert.deepEqual(status(), { sessionId: 'fixture', active: 0, watches: [] });
   f.busy();
   await f.start({ args: { secret: 'not-for-events' } });
   assert.equal(status().active, 1);
+  assert.deepEqual(warming(), { action: 'warm' });
   assert.equal(status().watches[0].intervalSeconds, 1);
   status().watches.pop();
   assert.equal(status().watches.length, 1);
   await until(() => status().watches[0].ready);
   assert.equal(status().active, 0);
+  assert.equal(warming(), undefined);
   f.settle();
   await until(() => f.messages.length === 1);
   assert.deepEqual(
@@ -204,6 +208,7 @@ test('status snapshots separate checking from queued delivery without exposing t
     if (reset === 'cancel') await f.call('watch_cancel', { id: status().watches[0].id });
     else f.events[reset]();
     assert.deepEqual(changes.at(-1), { sessionId: 'fixture', active: 0, watches: [] });
+    assert.equal(warming(), undefined);
   }
 });
 test('unknown tool rejected before registration', async (t) => {
