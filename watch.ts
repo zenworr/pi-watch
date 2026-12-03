@@ -1,24 +1,22 @@
-import { execFile } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
 import type { ExtensionAPI, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 
 // A projection emits the evidence itself. A separate boolean predicate can match a
 // reply but accidentally send an unrelated item from the same page.
 function project(filter: string, value: unknown, signal: AbortSignal): Promise<string> {
-  const input = JSON.stringify(value);
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      'jq',
-      ['-c', `first((${filter}) | select(. != null))`],
-      { signal, timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 },
-      (err, stdout, stderr) =>
-        err
-          ? reject(new Error(stderr.trim() || `jq failed: ${err.code ?? err.signal ?? err.name}`))
-          : resolve(stdout.trim()),
-    );
-    // jq can exit (e.g. on a compile error) before it reads its input.
-    child.stdin!.on('error', () => {});
-    child.stdin!.end(input);
+  signal.throwIfAborted();
+  const worker = new Worker(new URL('./projection.mjs', import.meta.url), { workerData: { filter, value }, execArgv: [] });
+  return new Promise<string>((resolve, reject) => {
+    const abort = () => worker.postMessage('abort');
+    signal.addEventListener('abort', abort, { once: true });
+    worker.once('message', ({ error, hit }: { error?: string; hit: string }) =>
+      error !== undefined ? reject(new Error(error)) : resolve(hit));
+    worker.once('error', reject);
+    worker.once('exit', () => {
+      signal.removeEventListener('abort', abort);
+      reject(new Error('Watch projection exited without a result'));
+    });
   });
 }
 

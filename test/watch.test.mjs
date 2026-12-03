@@ -75,6 +75,22 @@ test('immediate check, projected evidence and no unrelated MCP results', async (
   assert.doesNotMatch(f.messages[0], /WRONG/);
   assert.equal(await f.call('watch_list'), '[]');
 });
+test('projects large nested results and can cancel a running projection', async (t) => {
+  let checks = 0;
+  const f = fixture(t, async () => {
+    checks++;
+    return { isError: false, result: { content: [], structuredContent: { text: 'x'.repeat(4 << 20), id: 17 } } };
+  });
+  await f.start({ filter: '.id' });
+  await until(() => f.messages.length === 1);
+  assert.match(f.messages[0], /matched\n17/);
+  await f.start({ filter: '0 | while(true; .+1) | select(false)' });
+  await until(() => checks === 2);
+  await f.call('watch_cancel', { id: 2 });
+  await delay(80);
+  assert.equal(f.messages.length, 1);
+});
+
 test('serial repeated checks including slow tool; false is evidence', async (t) => {
   let calls = 0,
     active = 0;
