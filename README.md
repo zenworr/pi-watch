@@ -1,9 +1,8 @@
 # pi-watch
 
-This extension is archived. Use [Pi Background](https://github.com/zenworr/pi-background) instead.
+> [!NOTE]
+> **Archived.** Use [Jobs](https://github.com/zenworr/bitter-pi/blob/main/docs/jobs.md) in [Bitter Pi](https://github.com/zenworr/bitter-pi) to watch for results. Run a JavaScript job that checks your condition and set `notify: true` to wake Pi when it finishes.
 
 ```sh
-pi install git:github.com/zenworr/pi-background@main
+pi install git:github.com/zenworr/bitter-pi
 ```
-
-Use `background_watch` to wait for a matching Pi or MCP tool result. Use `background_list` to see active watches and `background_cancel` to stop waiting.
